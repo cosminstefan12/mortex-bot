@@ -1,5 +1,4 @@
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage } = require('@whiskeysockets/baileys');
-const qrcode = require('qrcode-terminal');
 const pino = require('pino');
 const yts = require('yt-search');
 const ytdlp = require('yt-dlp-exec');
@@ -8,26 +7,46 @@ const path = require('path');
 const os = require('os');
 
 const PREFIX = '.';
-const OWNER = '40770811929'; //
+const OWNER = '40770811929'; // numarul tau, fara +
+const BOT_NUMBER = '40770811929'; // numarul botului, fara +, fara spatii
 
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState('session');
   const sock = makeWASocket({
     auth: state,
     logger: pino({ level: 'silent' }),
-    browser: ['Mortex Bot', 'Chrome', '1.0.0']
+    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    printQRInTerminal: false
   });
+
+  if (!sock.authState.creds.registered) {
+    if (!BOT_NUMBER || BOT_NUMBER === '40700000000') {
+      console.log('EROARE: Pune numarul botului la BOT_NUMBER in index.js');
+    } else {
+      setTimeout(async () => {
+        try {
+          const code = await sock.requestPairingCode(BOT_NUMBER.replace(/[^0-9]/g, ''));
+          const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
+          console.log('==============================');
+          console.log('PAIR CODE:', formatted);
+          console.log('WhatsApp > Dispozitive conectate > Conecteaza un dispozitiv > Conecteaza cu numarul de telefon');
+          console.log('==============================');
+        } catch (e) {
+          console.error('Eroare pair code:', e);
+        }
+      }, 3000);
+    }
+  }
 
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr) qrcode.generate(qr, { small: true });
+    const { connection, lastDisconnect } = update;
     if (connection === 'open') console.log('Mortex Bot este online.');
     if (connection === 'close') {
       const reconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
       if (reconnect) startBot();
-      else console.log('Deconectat. Sterge folderul session si scaneaza din nou.');
+      else console.log('Deconectat. Sterge folderul session si cere alt pair code.');
     }
   });
 
