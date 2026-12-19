@@ -244,87 +244,99 @@ async function startBot() {
   });
 }
 
-// ---------- .play: YouTube, cu rezerva SoundCloud ----------
+// ---------- .play rapid: SoundCloud + YouTube in paralel, primul castiga ----------
+const { spawn } = require("child_process");
 let playBusy = false;
-async function downloadAudio(url, stamp, extraFlags = {}) {
-  await youtubedl(url, {
-    format: "bestaudio[ext=m4a]/bestaudio[filesize<16M]/bestaudio/best[height<=360]",
-    maxFilesize: "16M",
-    noPlaylist: true,
-    noWarnings: true,
-    noCheckCertificates: true,
-    output: path.join(os.tmpdir(), `${stamp}.%(ext)s`),
-    ...extraFlags,
-  }, { timeout: 120000 });
-  const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + ".") && !f.endsWith(".part"));
-  if (!file) throw new Error("Descarcarea a esuat.");
-  return file;
+const playCache = new Map(); // query normalizat -> {file, title}
+function ytDlpBinary() {
+  const candidates = [
+    path.join(__dirname, "bin", "yt-dlp"),
+    path.join(__dirname, "node_modules", "youtube-dl-exec", "bin", "yt-dlp"),
+  ];
+  return candidates.find((c) => fs.existsSync(c)) || null;
+}
+function downloadAttempt(source, query, stamp, children) {
+  return new Promise((resolve, reject) => {
+    const bin = ytDlpBinary();
+    const isUrl = /^https?:\/\//.test(query);
+    const target = isUrl ? query : source === "sc" ? `scsearch8:${query}` : `ytsearch1:${query}`;
+    const args = [
+      "--no-check-certificates", "--no-warnings", "--ignore-errors",
+      "--max-downloads", "1", "--match-filter", "duration < 600",
+      "--socket-timeout", "10", "--retries", "1", "--fragment-retries", "1",
+      "--concurrent-fragments", "4",
+      "-f", "bestaudio[abr<=96][ext=m4a]/bestaudio[abr<=128]/bestaudio[filesize<16M]/bestaudio",
+      "--max-filesize", "16M",
+      "-o", path.join(os.tmpdir(), `${stamp}-%(title)s.%(ext)s`),
+    ];
+    if (source === "yt") args.push("--extractor-args", "youtube:player_client=android,ios");
+    args.push(target);
+    const finish = () => {
+      const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + "-") && !f.endsWith(".part"));
+      if (file) resolve(file);
+      else reject(new Error(source + " nu a gasit melodia"));
+    };
+    if (bin) {
+      const child = spawn(bin, args, { stdio: "ignore" });
+      children.push(child);
+      const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 60000);
+      child.on("error", (e) => { clearTimeout(timer); reject(e); });
+      child.on("close", () => { clearTimeout(timer); finish(); });
+    } else {
+      // Rezerva fara binar standalone: prin youtube-dl-exec
+      youtubedl(target, {
+        format: "bestaudio[abr<=96][ext=m4a]/bestaudio[abr<=128]/bestaudio",
+        maxFilesize: "16M", ignoreErrors: true, maxDownloads: 1,
+        matchFilter: "duration < 600", noWarnings: true, noCheckCertificates: true,
+        output: path.join(os.tmpdir(), `${stamp}-%(title)s.%(ext)s`),
+      }, { timeout: 60000 }).then(finish).catch(() => finish());
+    }
+  });
 }
 async function playSong(sock, msg, from, query) {
-  if (!query) return sock.sendMessage(from, { text: `🎵 Foloseste: ${PREFIX}play nume melodie` }, { quoted: msg });
-  if (playBusy) return sock.sendMessage(from, { text: "⏳ Descarc deja o melodie, asteapta putin." }, { quoted: msg });
+  if (!query) return sock.sendMessage(from, { text: `🎵 Folosește: ${PREFIX}play nume melodie` }, { quoted: msg });
+  const cacheKey = query.toLowerCase().trim();
+  const cached = playCache.get(cacheKey);
+  if (cached && fs.existsSync(cached.file)) {
+    const buffer = fs.readFileSync(cached.file);
+    await sock.sendMessage(from, { audio: buffer, mimetype: "audio/mp4", ptt: false, fileName: cached.title + ".m4a" }, { quoted: msg });
+    return sock.sendMessage(from, { text: `🎵 *${cached.title}* ⚡ (din cache)` });
+  }
+  if (playBusy) return sock.sendMessage(from, { text: "⏳ Descarc deja o melodie, așteaptă puțin." }, { quoted: msg });
   playBusy = true;
   const stamp = `play-${Date.now()}`;
+  const children = [];
   try {
     await sock.sendMessage(from, { text: `🔎 Caut: *${query}*...` }, { quoted: msg });
-    let title = query, url = "", file = null, lastErr = null;
-
-    // 1) YouTube
-    try {
-      const info = await youtubedl(`ytsearch1:${query}`, {
-        dumpSingleJson: true, noPlaylist: true, noWarnings: true, skipDownload: true,
-        noCheckCertificates: true, extractorArgs: "youtube:player_client=android,ios,web",
-      }, { timeout: 60000 });
-      const video = info.entries ? info.entries[0] : info;
-      if (!video) throw new Error("Nu am gasit nimic pe YouTube.");
-      if (video.duration && video.duration > 600) throw new Error("Melodia e prea lunga (maxim 10 minute).");
-      title = video.title || query;
-      url = video.webpage_url || `https://www.youtube.com/watch?v=${video.id}`;
-      file = await downloadAudio(url, stamp, { extractorArgs: "youtube:player_client=android,ios,web" });
-    } catch (e) {
-      lastErr = e;
-      console.error("Eroare .play YouTube:", String(e.message || e).slice(0, 300));
-    }
-
-    // 2) Rezerva: SoundCloud (YouTube blocheaza des serverele)
-    if (!file) {
-      const info = await youtubedl(`scsearch5:${query}`, {
-        dumpSingleJson: true, flatPlaylist: true, noWarnings: true, skipDownload: true,
-        noCheckCertificates: true,
-      }, { timeout: 60000 });
-      const entries = (info.entries || []).filter((e) => e && (!e.duration || e.duration <= 600));
-      for (const entry of entries) {
-        try {
-          file = await downloadAudio(entry.url || entry.webpage_url, stamp);
-          title = entry.title || query;
-          url = entry.webpage_url || entry.url || "";
-          break;
-        } catch (e) {
-          lastErr = e;
-          console.error("Eroare .play SoundCloud:", String(e.message || e).slice(0, 200));
-        }
-      }
-    }
-    if (!file) throw lastErr || new Error("Nu am gasit melodia.");
-
+    const isUrl = /^https?:\/\//.test(query);
+    const attempts = isUrl
+      ? [downloadAttempt("yt", query, stamp + "a", children)]
+      : [
+          downloadAttempt("sc", query, stamp + "a", children),
+          downloadAttempt("yt", query, stamp + "b", children),
+        ];
+    const file = await Promise.any(attempts);
+    for (const c of children) { try { c.kill("SIGKILL"); } catch {} }
     const filePath = path.join(os.tmpdir(), file);
+    const title = file.replace(/^play-\d+[ab]-/, "").replace(/\.[^.]+$/, "");
     const buffer = fs.readFileSync(filePath);
-    fs.unlinkSync(filePath);
-    if (buffer.length > 16 * 1024 * 1024) throw new Error("Fisierul e prea mare pentru WhatsApp.");
+    if (buffer.length > 16 * 1024 * 1024) throw new Error("Fișierul e prea mare pentru WhatsApp.");
+    // Cache pentru data viitoare (instant)
+    const cacheFile = path.join(os.tmpdir(), `cache-${Buffer.from(cacheKey).toString("hex").slice(0, 40)}.m4a`);
+    try { fs.copyFileSync(filePath, cacheFile); playCache.set(cacheKey, { file: cacheFile, title }); } catch {}
     const ext = path.extname(file).slice(1).toLowerCase();
-    const mimetype = ext === "m4a" || ext === "mp4" ? "audio/mp4" : ext === "mp3" ? "audio/mpeg" : "audio/ogg";
-    await sock.sendMessage(from, {
-      audio: buffer, mimetype, ptt: false, fileName: `${title}.${ext}`,
-    }, { quoted: msg });
-    await sock.sendMessage(from, { text: `🎵 *${title}*${url ? `\n${url}` : ""}` });
+    const mimetype = ext === "mp3" ? "audio/mpeg" : ext === "ogg" || ext === "opus" ? "audio/ogg" : "audio/mp4";
+    await sock.sendMessage(from, { audio: buffer, mimetype, ptt: false, fileName: `${title}.${ext}` }, { quoted: msg });
+    await sock.sendMessage(from, { text: `🎵 *${title}*` });
   } catch (err) {
-    console.error("Eroare .play:", String(err.message || err).slice(0, 300));
+    console.error("Eroare .play:", String(err.message || err).slice(0, 200));
     await sock.sendMessage(from, {
-      text: "❌ Nu am putut descarca melodia. Incearca alt nume (cu artistul) sau mai tarziu.",
+      text: "❌ Nu am găsit melodia. Încearcă cu artistul + numele exact, ex: .play Adi - Totul Meu",
     }, { quoted: msg }).catch(() => {});
   } finally {
     playBusy = false;
-    for (const f of fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(stamp + "."))) {
+    for (const c of children) { try { c.kill("SIGKILL"); } catch {} }
+    for (const f of fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(stamp))) {
       try { fs.unlinkSync(path.join(os.tmpdir(), f)); } catch {}
     }
   }
