@@ -16,12 +16,18 @@ const {
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   Browsers,
+  downloadMediaMessage,
 } = require("@whiskeysockets/baileys");
+const X = require("./extra");
+const { handleExtra } = require("./handler");
+const { handleExtra2 } = require("./handler2");
+const { handleExtra3 } = require("./handler3");
 const config = require("./config");
 
 const PREFIX = config.prefix || ".";
 const startedAt = Date.now();
 const cooldowns = new Map();
+const spamTrack = new Map();
 
 // ---------- setari per grup (welcome / antilink), salvate pe disc ----------
 const dataDir = path.join(__dirname, "data");
@@ -136,55 +142,12 @@ const ballAnswers = [
   "Clar da.", "Mai bine nu-ti spun acum.", "Probabil nu.",
 ];
 
-function menuText(pushName) {
-  const p = PREFIX;
-  return `╭━━〔 🤖 *${config.botName}* 〕━━╮
-┃ Salut, *${pushName || "prietene"}*!
-┃ Prefix: *${p}*  •  Uptime: ${uptime()}
-╰━━━━━━━━━━━━━━━━━━╯
-
-*📌 GENERAL*
-${p}menu — meniul asta
-${p}ping — verifica daca botul merge
-${p}info — informatii despre bot
-${p}owner — cine e ownerul
-
-*👥 GRUP* _(doar admini)_
-${p}tagall [text] — eticheteaza toti membrii
-${p}hidetag [text] — eticheteaza pe ascuns
-${p}kick @user — da afara un membru
-${p}add 407xxxxxxxx — adauga un membru
-${p}promote @user — fa admin
-${p}demote @user — scoate admin
-${p}open / ${p}close — deschide/inchide grupul
-${p}link — linkul de invitatie
-${p}revoke — reseteaza linkul
-${p}setname [nume] — schimba numele grupului
-${p}setdesc [text] — schimba descrierea
-${p}groupinfo — informatii despre grup
-${p}admins — lista adminilor
-${p}welcome on/off — mesaj de bun venit
-${p}antilink on/off — sterge linkurile
-
-*🎵 MUZICA*
-${p}play [nume melodie] — trimite melodia audio
-
-*🎉 FUN*
-${p}joke — o gluma
-${p}quote — un citat
-${p}fact — un fapt interesant
-${p}truth — adevar (pentru joc)
-${p}dare — provocare
-${p}8ball [intrebare] — bila magica
-${p}coin — cap sau pajura
-${p}dice — arunca zarul
-${p}rps piatra|hartie|foarfeca
-${p}ship @a @b — compatibilitate ❤️
-${p}rate [ceva] — nota de la 0 la 100
-${p}pick a|b|c — alege pentru tine
-${p}hug @user / ${p}slap @user
-
-_Tip: la kick/promote/demote poti da si reply la mesajul persoanei._`;
+function menuText(pushName, category) {
+  if (category) {
+    const cat = X.categoryMenu(config, category.toLowerCase(), uptime);
+    if (cat) return cat;
+  }
+  return X.menuText(config, pushName, uptime);
 }
 
 // ---------- bot ----------
@@ -257,11 +220,13 @@ async function startBot() {
   sock.ev.on("group-participants.update", async ({ id, participants, action }) => {
     if (!groupSettings(id).welcome) return;
     for (const jid of participants) {
+      const gs = groupSettings(id);
+      const fill = (t) => t.replace(/@user/g, mention(jid));
       const text =
         action === "add"
-          ? `👋 Bun venit in grup, ${mention(jid)}! Scrie ${PREFIX}menu ca sa vezi ce pot face.`
+          ? fill(gs.welcomeText || `👋 Bun venit în grup, @user! Scrie ${PREFIX}menu ca să vezi ce pot face.`)
           : action === "remove"
-            ? `👋 ${mention(jid)} a parasit grupul. Drum bun!`
+            ? fill(gs.goodbyeText || `👋 @user a părăsit grupul. Drum bun!`)
             : null;
       if (text) await sock.sendMessage(id, { text, mentions: [jid] }).catch(() => {});
     }
@@ -389,6 +354,33 @@ async function handleMessage(sock, msg) {
     }
   }
 
+  // XP pentru activitate
+  if (!msg.key.fromMe) {
+    const u = X.userOf(sender);
+    u.xp += 1 + Math.floor(Math.random() * 5);
+    if (u.xp >= u.level * 100) { u.xp = 0; u.level++; u.coins += 100; }
+    X.saveEcon();
+  }
+  // Mute / anti-badword / anti-spam
+  if (isGroup && !msg.key.fromMe) {
+    const gs = groupSettings(from);
+    const senderNum = numberOf(sender);
+    const bad = gs.antibadword && (gs.badwords || []).some((w) => body.toLowerCase().includes(w));
+    if ((gs.muted || []).includes(senderNum) || bad) {
+      await sock.sendMessage(from, { delete: msg.key }).catch(() => {});
+      if (bad) await sock.sendMessage(from, { text: `🚫 ${mention(sender)}, limbaj interzis în acest grup!`, mentions: [sender] }).catch(() => {});
+      return;
+    }
+    if (gs.antispam) {
+      const key = from + ":" + senderNum;
+      const arr = (spamTrack.get(key) || []).filter((t) => Date.now() - t < 10000);
+      arr.push(Date.now()); spamTrack.set(key, arr);
+      if (arr.length > 6) {
+        await sock.sendMessage(from, { delete: msg.key }).catch(() => {});
+        return;
+      }
+    }
+  }
   if (!body.startsWith(PREFIX)) return;
   const [rawCmd, ...args] = body.slice(PREFIX.length).trim().split(/\s+/);
   const cmd = (rawCmd || "").toLowerCase();
@@ -405,7 +397,7 @@ async function handleMessage(sock, msg) {
   // --- comenzi generale + fun (merg si in privat, si in grup) ---
   switch (cmd) {
     case "menu": case "help": case "meniu":
-      return reply(menuText(msg.pushName));
+      return reply(menuText(msg.pushName, args[0]));
     case "ping": {
       const t = Date.now();
       await reply("🏓 Pong!");
@@ -466,6 +458,31 @@ async function handleMessage(sock, msg) {
         : `👋💥 ${mention(sender)} ii da o palma (in joaca) lui ${mention(target)}!`;
       return reply(text, [sender, target]);
     }
+  }
+
+  // --- comenzi extra (200+) ---
+  const ctx = {
+    sock, msg, from, sender, cmd, args, argText, reply, isGroup, isOwner,
+    targetsOf, mention, numberOf, PREFIX, config, uptime, groupSettings, saveSettings,
+    isAdmin, contextOf, youtubedl,
+    downloadMedia: async (m) => {
+      const ctxq = contextOf(m);
+      const quoted = ctxq.quotedMessage;
+      const targetMsg = quoted
+        ? { key: { remoteJid: from, id: ctxq.stanzaId, participant: ctxq.participant }, message: quoted }
+        : m;
+      const type = Object.keys(targetMsg.message || {})[0];
+      if (!["imageMessage", "videoMessage", "stickerMessage"].includes(type)) return null;
+      return downloadMediaMessage(targetMsg, "buffer", {}, { logger: pino({ level: "silent" }) }).catch(() => null);
+    },
+  };
+  try {
+    if (await handleExtra(ctx)) return;
+    if (await handleExtra2(ctx)) return;
+    if (await handleExtra3(ctx)) return;
+  } catch (err) {
+    console.error("Eroare comanda extra:", cmd, String(err.message || err).slice(0, 200));
+    return reply("❌ A apărut o eroare la comanda asta. Încearcă din nou.");
   }
 
   // --- comenzi de grup ---
