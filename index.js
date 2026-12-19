@@ -3,13 +3,19 @@ const http = require("http");
 const path = require("path");
 const os = require("os");
 const pino = require("pino");
-const youtubedl = require("youtube-dl-exec");
+// Pe Render folosim binarul standalone yt-dlp din ./bin (nu cere Python);
+// local, fara binar, cade pe cel descarcat de youtube-dl-exec.
+const ytDlpPath = path.join(__dirname, "bin", "yt-dlp");
+const youtubedl = fs.existsSync(ytDlpPath)
+  ? require("youtube-dl-exec").create(ytDlpPath)
+  : require("youtube-dl-exec");
 const qrcode = require("qrcode-terminal");
 const {
   default: makeWASocket,
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  Browsers,
 } = require("@whiskeysockets/baileys");
 const config = require("./config");
 
@@ -182,6 +188,29 @@ _Tip: la kick/promote/demote poti da si reply la mesajul persoanei._`;
 }
 
 // ---------- bot ----------
+let sockRef = null;
+let botOnline = false;
+let botRegistered = false;
+let pairingCodeCache = null;
+let pairingInProgress = false;
+
+async function requestPairing(number) {
+  const num = numberOf(number);
+  if (botOnline || botRegistered) return { ok: true, online: true };
+  if (!sockRef) throw new Error("Botul inca porneste, incearca in cateva secunde.");
+  if (pairingCodeCache) return { ok: true, code: pairingCodeCache };
+  if (pairingInProgress) throw new Error("Codul se genereaza deja, asteapta putin.");
+  pairingInProgress = true;
+  try {
+    const code = await sockRef.requestPairingCode(num);
+    pairingCodeCache = code;
+    console.log(`\n🔑 Cod de asociere: ${code}`);
+    return { ok: true, code };
+  } finally {
+    pairingInProgress = false;
+  }
+}
+
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, "auth"));
   const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
@@ -190,34 +219,33 @@ async function startBot() {
     version,
     auth: state,
     logger: pino({ level: "silent" }),
-    browser: [config.botName, "Chrome", "1.0.0"],
+    browser: Browsers.macOS("Chrome"),
   });
 
+  sockRef = sock;
+  botRegistered = Boolean(state.creds.registered);
   sock.ev.on("creds.update", saveCreds);
-
-  // Cod de asociere (optional, in loc de QR)
-  if (config.pairingNumber && !state.creds.registered) {
-    setTimeout(async () => {
-      try {
-        const code = await sock.requestPairingCode(numberOf(config.pairingNumber));
-        console.log(`\n🔑 Cod de asociere: ${code}`);
-        console.log("WhatsApp > Dispozitive asociate > Asociaza cu numarul de telefon\n");
-      } catch (e) {
-        console.error("Nu am putut cere codul de asociere:", e.message);
-      }
-    }, 3000);
-  }
 
   sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
     if (qr && !config.pairingNumber) {
       console.log("\n📷 Scaneaza codul QR cu WhatsApp > Dispozitive asociate:\n");
       qrcode.generate(qr, { small: true });
     }
-    if (connection === "open") console.log(`✅ ${config.botName} este online! Scrie ${PREFIX}menu intr-un grup.`);
+    if (connection === "open") {
+      botOnline = true;
+      botRegistered = true;
+      pairingCodeCache = null;
+      console.log(`✅ ${config.botName} este online! Scrie ${PREFIX}menu intr-un grup.`);
+    }
     if (connection === "close") {
+      botOnline = false;
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        console.log("❌ Deconectat definitiv. Sterge folderul auth/ si porneste din nou.");
+        console.log("❌ Deconectat definitiv. Resetez sesiunea si repornesc pentru o noua asociere.");
+        botRegistered = false;
+        pairingCodeCache = null;
+        fs.rmSync(path.join(__dirname, "auth"), { recursive: true, force: true });
+        setTimeout(startBot, 3000);
       } else {
         console.log("🔄 Conexiune intrerupta, ma reconectez...");
         setTimeout(startBot, 3000);
@@ -493,15 +521,97 @@ async function handleMessage(sock, msg) {
   }
 }
 
-// Pe Render (plan gratuit) serviciul trebuie sa raspunda HTTP pe PORT,
-// altfel Render il considera mort. Local, fara PORT, nu porneste nimic in plus.
+// ---------- site de asociere (pe Render, la linkul serviciului) ----------
+const pairingPage = `<!doctype html>
+<html lang="ro"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MorteX Bot — Asociere WhatsApp</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0b141a;color:#e9edef;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:20px;box-sizing:border-box}
+  .card{background:#111b21;border:1px solid #222d34;border-radius:16px;padding:28px;max-width:420px;width:100%;text-align:center}
+  h1{font-size:24px;margin:0 0 8px} p{color:#8696a0;line-height:1.5}
+  input{width:100%;box-sizing:border-box;padding:14px;border-radius:10px;border:1px solid #2a3942;background:#202c33;color:#e9edef;font-size:18px;text-align:center;margin:14px 0}
+  button{width:100%;padding:14px;border:0;border-radius:10px;background:#00a884;color:#fff;font-size:17px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.5}
+  #code{font-size:34px;font-weight:700;letter-spacing:3px;margin:20px 0 6px;color:#25d366;word-break:break-all}
+  #msg{margin-top:14px;min-height:24px}
+  .steps{text-align:left;color:#8696a0;font-size:14px;line-height:1.7;margin-top:18px}
+</style></head><body>
+<div class="card">
+  <h1>🤖 MorteX Bot</h1>
+  <p id="status">Verific starea botului…</p>
+  <input id="num" inputmode="tel" placeholder="407xxxxxxxx" autocomplete="tel">
+  <button id="btn">Generează codul</button>
+  <div id="code"></div>
+  <div id="msg"></div>
+  <div class="steps">
+    1. Bagă numărul tău de WhatsApp (cu 40 în față).<br>
+    2. Apasă „Generează codul”.<br>
+    3. În WhatsApp: Setări → Dispozitive asociate → Asociază un dispozitiv → Asociază cu numărul de telefon.<br>
+    4. Introdu codul afișat aici, rapid.
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+async function status(){
+  try{const r=await fetch('/status');const d=await r.json();
+    $('status').textContent=d.online?'✅ Botul este online! Scrie .menu într-un grup.':'Botul așteaptă asocierea cu WhatsApp.';
+    if(d.online){$('btn').disabled=true;$('num').disabled=true;}
+  }catch(e){$('status').textContent='Botul pornește…';}
+}
+status();setInterval(status,5000);
+$('btn').onclick=async()=>{
+  const number=$('num').value.replace(/\D/g,'');
+  if(number.length<10){$('msg').textContent='⚠️ Bagă numărul complet, ex. 407xxxxxxxx';return;}
+  $('btn').disabled=true;$('msg').textContent='⏳ Generez codul…';$('code').textContent='';
+  try{
+    const r=await fetch('/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({number})});
+    const d=await r.json();
+    if(d.online){$('msg').textContent='✅ Botul este deja online!';status();return;}
+    if(!r.ok||!d.code)throw new Error(d.error||'Nu am putut genera codul.');
+    $('code').textContent=d.code.slice(0,4)+'-'+d.code.slice(4);
+    $('msg').textContent='Introdu codul acum în WhatsApp. Expiră repede!';
+  }catch(e){$('msg').textContent='❌ '+e.message;$('btn').disabled=false;}
+};
+</script></body></html>`;
+
 if (process.env.PORT) {
   http
-    .createServer((req, res) => {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end(req.url === "/health" ? "ok" : `${config.botName} este online.`);
+    .createServer(async (req, res) => {
+      const sendJson = (status, obj) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        return res.end("ok");
+      }
+      if (req.url === "/status") return sendJson(200, { online: botOnline, registered: botRegistered });
+      if (req.url === "/pair" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => { body += c; if (body.length > 1000) req.destroy(); });
+        req.on("end", async () => {
+          try {
+            const { number } = JSON.parse(body || "{}");
+            const num = numberOf(number || "");
+            const allowed = config.ownerNumbers.map(numberOf).filter(Boolean);
+            if (allowed.length && !allowed.includes(num)) {
+              return sendJson(403, { error: "Numarul nu este cel al ownerului botului." });
+            }
+            if (num.length < 10 || num.length > 15) return sendJson(400, { error: "Numar invalid." });
+            const result = await requestPairing(num);
+            return sendJson(200, result);
+          } catch (e) {
+            console.error("Eroare generare cod:", e.message);
+            return sendJson(500, { error: "Nu am putut genera codul. Asteapta un minut si incearca din nou." });
+          }
+        });
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(pairingPage);
     })
-    .listen(process.env.PORT, () => console.log(`🌐 Health server pe portul ${process.env.PORT}`));
+    .listen(process.env.PORT, () => console.log(`🌐 Site de asociere pe portul ${process.env.PORT}`));
 }
 
 startBot().catch((err) => {
