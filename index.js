@@ -265,11 +265,12 @@ function downloadAttempt(source, query, stamp, children) {
       "--max-downloads", "1", "--match-filter", "duration < 600",
       "--socket-timeout", "10", "--retries", "1", "--fragment-retries", "1",
       "--concurrent-fragments", "4",
-      "-f", "bestaudio[abr<=96][ext=m4a]/bestaudio[abr<=128]/bestaudio[filesize<16M]/bestaudio",
+      "-f", "bestaudio[ext=m4a][abr>=96][abr<=160]/bestaudio[abr<=128]/bestaudio[filesize<16M]/bestaudio",
       "--max-filesize", "16M",
       "-o", path.join(os.tmpdir(), `${stamp}-%(title)s.%(ext)s`),
     ];
-    if (source === "yt") args.push("--extractor-args", "youtube:player_client=android,ios");
+    // Fara player_client fortat: clientul implicit yt-dlp primeste formatele audio;
+    // android/ios dau "Requested format is not available" pentru multe melodii.
     args.push(target);
     const finish = () => {
       const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + "-") && !f.endsWith(".part"));
@@ -285,7 +286,7 @@ function downloadAttempt(source, query, stamp, children) {
     } else {
       // Rezerva fara binar standalone: prin youtube-dl-exec
       youtubedl(target, {
-        format: "bestaudio[abr<=96][ext=m4a]/bestaudio[abr<=128]/bestaudio",
+        format: "bestaudio[ext=m4a][abr>=96][abr<=160]/bestaudio[abr<=128]/bestaudio",
         maxFilesize: "16M", ignoreErrors: true, maxDownloads: 1,
         matchFilter: "duration < 600", noWarnings: true, noCheckCertificates: true,
         output: path.join(os.tmpdir(), `${stamp}-%(title)s.%(ext)s`),
@@ -315,10 +316,22 @@ async function playSong(sock, msg, from, query) {
           downloadAttempt("sc", query, stamp + "a", children),
           downloadAttempt("yt", query, stamp + "b", children),
         ];
-    const file = await Promise.any(attempts);
+    let file;
+    try {
+      file = await Promise.any(attempts);
+    } catch {
+      // A doua sansa: cautare simplificata (fara diacritice, doar titlul dupa "-")
+      const simple = query.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .split("-").pop().trim();
+      if (isUrl || !simple || simple.toLowerCase() === query.toLowerCase()) throw new Error("negasit");
+      file = await Promise.any([
+        downloadAttempt("sc", simple, stamp + "c", children),
+        downloadAttempt("yt", simple, stamp + "d", children),
+      ]);
+    }
     for (const c of children) { try { c.kill("SIGKILL"); } catch {} }
     const filePath = path.join(os.tmpdir(), file);
-    const title = file.replace(/^play-\d+[ab]-/, "").replace(/\.[^.]+$/, "");
+    const title = file.replace(/^play-\d+[a-d]-/, "").replace(/\.[^.]+$/, "");
     const buffer = fs.readFileSync(filePath);
     if (buffer.length > 16 * 1024 * 1024) throw new Error("Fișierul e prea mare pentru WhatsApp.");
     // Cache pentru data viitoare (instant)

@@ -343,7 +343,6 @@ async function handleExtra2(ctx) {
       await youtubedl(url, {
         format: isAudio ? "bestaudio[ext=m4a]/bestaudio" : "best[height<=480][ext=mp4]/best[height<=480]/best",
         maxFilesize: "16M", noPlaylist: true, noWarnings: true, noCheckCertificates: true,
-        extractorArgs: "youtube:player_client=android,ios,web",
         output: path.join(os.tmpdir(), `${stamp}.%(ext)s`),
       }, { timeout: 120000 });
       const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + ".") && !f.endsWith(".part"));
