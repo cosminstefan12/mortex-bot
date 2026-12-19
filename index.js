@@ -1,0 +1,453 @@
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+const pino = require("pino");
+const qrcode = require("qrcode-terminal");
+const {
+  default: makeWASocket,
+  DisconnectReason,
+  useMultiFileAuthState,
+  fetchLatestBaileysVersion,
+} = require("@whiskeysockets/baileys");
+const config = require("./config");
+
+const PREFIX = config.prefix || ".";
+const startedAt = Date.now();
+const cooldowns = new Map();
+
+// ---------- setari per grup (welcome / antilink), salvate pe disc ----------
+const dataDir = path.join(__dirname, "data");
+const settingsFile = path.join(dataDir, "settings.json");
+let settings = {};
+try {
+  settings = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+} catch {
+  settings = {};
+}
+function saveSettings() {
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+}
+function groupSettings(jid) {
+  if (!settings[jid]) settings[jid] = { welcome: false, antilink: false };
+  return settings[jid];
+}
+
+// ---------- ajutor ----------
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const numberOf = (jid = "") => String(jid).split("@")[0].split(":")[0].replace(/\D/g, "");
+const jidOfNumber = (num) => `${String(num).replace(/\D/g, "")}@s.whatsapp.net`;
+const mention = (jid) => `@${numberOf(jid)}`;
+
+function textOf(msg) {
+  const m = msg.message || {};
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    ""
+  ).trim();
+}
+function contextOf(msg) {
+  const m = msg.message || {};
+  return (
+    m.extendedTextMessage?.contextInfo ||
+    m.imageMessage?.contextInfo ||
+    m.videoMessage?.contextInfo ||
+    {}
+  );
+}
+function targetsOf(msg, args) {
+  const ctx = contextOf(msg);
+  const mentioned = ctx.mentionedJid || [];
+  if (mentioned.length) return mentioned;
+  if (ctx.participant) return [ctx.participant]; // raspuns la un mesaj
+  const num = (args.join(" ").match(/\d{7,15}/) || [])[0];
+  return num ? [jidOfNumber(num)] : [];
+}
+function participantIds(p) {
+  return [p.id, p.lid, p.phoneNumber].filter(Boolean).map(numberOf);
+}
+function isAdmin(participants, jid) {
+  const num = numberOf(jid);
+  const p = participants.find((x) => participantIds(x).includes(num));
+  return Boolean(p && (p.admin === "admin" || p.admin === "superadmin"));
+}
+function uptime() {
+  const s = Math.floor((Date.now() - startedAt) / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return `${h}h ${m}m ${sec}s`;
+}
+
+// ---------- texte fun ----------
+const jokes = [
+  "De ce nu se cearta niciodata doi pereti? Pentru ca se intalnesc la colt.",
+  "Ce face un peste cand e obosit? Se culca pe fundul apei... la propriu.",
+  "De ce a traversat gaina strada? Ca sa ajunga pe partea cealalta a glumei.",
+  "Cum se numeste un caine magician? Labracadabrador.",
+  "Ce spune un perete altui perete? Ne vedem la colt!",
+  "De ce nu joaca scheletii fotbal? Nu au curaj... le lipsesc matele.",
+  "Ce face o albina in sala de sport? Zumba.",
+  "Cum iti dai seama ca un elefant a fost in frigider? Dupa urmele din unt.",
+];
+const quotes = [
+  "Nu numara zilele, fa zilele sa conteze. — Muhammad Ali",
+  "Cea mai buna cale de a prezice viitorul este sa-l creezi. — Peter Drucker",
+  "Succesul nu e final, esecul nu e fatal: curajul de a continua conteaza. — Winston Churchill",
+  "Fii schimbarea pe care vrei sa o vezi in lume. — Mahatma Gandhi",
+  "Singura limita este cea pe care ti-o pui singur.",
+];
+const truths = [
+  "Care e cel mai rusinos lucru pe care l-ai facut vreodata?",
+  "Ai mintit vreodata ca sa scapi de o intalnire? Povesteste.",
+  "Care e cel mai ciudat vis pe care ti-l amintesti?",
+  "Ce obicei ai si nu l-ai recunoaste in public?",
+  "Care a fost cea mai proasta scuza pe care ai folosit-o?",
+  "Daca ai putea sterge o amintire, care ar fi?",
+];
+const dares = [
+  "Trimite un mesaj vocal in care canti 10 secunde dintr-o melodie.",
+  "Schimba-ti poza de profil cu una amuzanta pentru o ora.",
+  "Scrie-i ultimului contact: 'Am visat ca mi-ai furat papucii.'",
+  "Fa 15 flotari si trimite dovada in grup.",
+  "Vorbește urmatoarele 5 mesaje doar in rime.",
+  "Pune ca status: 'Am pierdut o provocare in grup.' pentru o ora.",
+];
+const facts = [
+  "Mierea nu se strica niciodata. Arheologii au gasit miere comestibila veche de 3000 de ani.",
+  "Caracatitele au trei inimi.",
+  "Bananalele sunt, botanic vorbind, fructe de padure. Capsunile nu sunt.",
+  "Un fulger este de cinci ori mai fierbinte decat suprafata Soarelui.",
+  "Wombatii fac caca in forma de cub.",
+  "Inima unei balene albastre este cat o masina mica.",
+];
+const ballAnswers = [
+  "Da, sigur.", "Nu, in niciun caz.", "Poate... intreaba mai tarziu.",
+  "Semnele spun ca da.", "Slabe sanse.", "100% da!", "Nu conta pe asta.",
+  "Clar da.", "Mai bine nu-ti spun acum.", "Probabil nu.",
+];
+
+function menuText(pushName) {
+  const p = PREFIX;
+  return `╭━━〔 🤖 *${config.botName}* 〕━━╮
+┃ Salut, *${pushName || "prietene"}*!
+┃ Prefix: *${p}*  •  Uptime: ${uptime()}
+╰━━━━━━━━━━━━━━━━━━╯
+
+*📌 GENERAL*
+${p}menu — meniul asta
+${p}ping — verifica daca botul merge
+${p}info — informatii despre bot
+${p}owner — cine e ownerul
+
+*👥 GRUP* _(doar admini)_
+${p}tagall [text] — eticheteaza toti membrii
+${p}hidetag [text] — eticheteaza pe ascuns
+${p}kick @user — da afara un membru
+${p}add 407xxxxxxxx — adauga un membru
+${p}promote @user — fa admin
+${p}demote @user — scoate admin
+${p}open / ${p}close — deschide/inchide grupul
+${p}link — linkul de invitatie
+${p}revoke — reseteaza linkul
+${p}setname [nume] — schimba numele grupului
+${p}setdesc [text] — schimba descrierea
+${p}groupinfo — informatii despre grup
+${p}admins — lista adminilor
+${p}welcome on/off — mesaj de bun venit
+${p}antilink on/off — sterge linkurile
+
+*🎉 FUN*
+${p}joke — o gluma
+${p}quote — un citat
+${p}fact — un fapt interesant
+${p}truth — adevar (pentru joc)
+${p}dare — provocare
+${p}8ball [intrebare] — bila magica
+${p}coin — cap sau pajura
+${p}dice — arunca zarul
+${p}rps piatra|hartie|foarfeca
+${p}ship @a @b — compatibilitate ❤️
+${p}rate [ceva] — nota de la 0 la 100
+${p}pick a|b|c — alege pentru tine
+${p}hug @user / ${p}slap @user
+
+_Tip: la kick/promote/demote poti da si reply la mesajul persoanei._`;
+}
+
+// ---------- bot ----------
+async function startBot() {
+  const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, "auth"));
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    browser: [config.botName, "Chrome", "1.0.0"],
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+
+  // Cod de asociere (optional, in loc de QR)
+  if (config.pairingNumber && !state.creds.registered) {
+    setTimeout(async () => {
+      try {
+        const code = await sock.requestPairingCode(numberOf(config.pairingNumber));
+        console.log(`\n🔑 Cod de asociere: ${code}`);
+        console.log("WhatsApp > Dispozitive asociate > Asociaza cu numarul de telefon\n");
+      } catch (e) {
+        console.error("Nu am putut cere codul de asociere:", e.message);
+      }
+    }, 3000);
+  }
+
+  sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
+    if (qr && !config.pairingNumber) {
+      console.log("\n📷 Scaneaza codul QR cu WhatsApp > Dispozitive asociate:\n");
+      qrcode.generate(qr, { small: true });
+    }
+    if (connection === "open") console.log(`✅ ${config.botName} este online! Scrie ${PREFIX}menu intr-un grup.`);
+    if (connection === "close") {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (code === DisconnectReason.loggedOut) {
+        console.log("❌ Deconectat definitiv. Sterge folderul auth/ si porneste din nou.");
+      } else {
+        console.log("🔄 Conexiune intrerupta, ma reconectez...");
+        setTimeout(startBot, 3000);
+      }
+    }
+  });
+
+  // Mesaj de bun venit / ramas-bun
+  sock.ev.on("group-participants.update", async ({ id, participants, action }) => {
+    if (!groupSettings(id).welcome) return;
+    for (const jid of participants) {
+      const text =
+        action === "add"
+          ? `👋 Bun venit in grup, ${mention(jid)}! Scrie ${PREFIX}menu ca sa vezi ce pot face.`
+          : action === "remove"
+            ? `👋 ${mention(jid)} a parasit grupul. Drum bun!`
+            : null;
+      if (text) await sock.sendMessage(id, { text, mentions: [jid] }).catch(() => {});
+    }
+  });
+
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
+    for (const msg of messages) {
+      try {
+        await handleMessage(sock, msg);
+      } catch (err) {
+        console.error("Eroare la procesarea mesajului:", err);
+      }
+    }
+  });
+}
+
+async function handleMessage(sock, msg) {
+  if (!msg.message || msg.key.remoteJid === "status@broadcast") return;
+  const from = msg.key.remoteJid;
+  const isGroup = from.endsWith("@g.us");
+  const sender = msg.key.participant || from;
+  const body = textOf(msg);
+  if (!body) return;
+
+  const reply = (text, mentions = []) =>
+    sock.sendMessage(from, { text, mentions }, { quoted: msg });
+
+  // Antilink: sterge linkurile trimise de non-admini
+  if (isGroup && groupSettings(from).antilink && /(https?:\/\/|chat\.whatsapp\.com)/i.test(body)) {
+    const meta = await sock.groupMetadata(from).catch(() => null);
+    if (meta && !isAdmin(meta.participants, sender) && !msg.key.fromMe) {
+      await sock.sendMessage(from, { delete: msg.key }).catch(() => {});
+      await sock.sendMessage(from, {
+        text: `🚫 ${mention(sender)}, linkurile nu sunt permise in acest grup!`,
+        mentions: [sender],
+      });
+      return;
+    }
+  }
+
+  if (!body.startsWith(PREFIX)) return;
+  const [rawCmd, ...args] = body.slice(PREFIX.length).trim().split(/\s+/);
+  const cmd = (rawCmd || "").toLowerCase();
+  const argText = args.join(" ");
+
+  // Anti-spam: o comanda la 2 secunde per persoana
+  const last = cooldowns.get(sender) || 0;
+  if (Date.now() - last < 2000 && !msg.key.fromMe) return;
+  cooldowns.set(sender, Date.now());
+
+  const isOwner =
+    msg.key.fromMe || config.ownerNumbers.map(numberOf).includes(numberOf(sender));
+
+  // --- comenzi generale + fun (merg si in privat, si in grup) ---
+  switch (cmd) {
+    case "menu": case "help": case "meniu":
+      return reply(menuText(msg.pushName));
+    case "ping": {
+      const t = Date.now();
+      await reply("🏓 Pong!");
+      return sock.sendMessage(from, { text: `⚡ Viteza: ${Date.now() - t}ms • Uptime: ${uptime()}` });
+    }
+    case "info":
+      return reply(`🤖 *${config.botName}*\nOwner: ${config.ownerName}\nPrefix: ${PREFIX}\nUptime: ${uptime()}\nScrie ${PREFIX}menu pentru comenzi.`);
+    case "owner":
+      return reply(`👑 Ownerul botului este *${config.ownerName}*.`);
+    case "joke": case "gluma":
+      return reply(`😂 ${pick(jokes)}`);
+    case "quote": case "citat":
+      return reply(`💬 ${pick(quotes)}`);
+    case "fact":
+      return reply(`🧠 ${pick(facts)}`);
+    case "truth": case "adevar":
+      return reply(`🤫 *Adevar:* ${pick(truths)}`);
+    case "dare": case "provocare":
+      return reply(`🔥 *Provocare:* ${pick(dares)}`);
+    case "8ball":
+      if (!argText) return reply(`🎱 Pune si o intrebare: ${PREFIX}8ball o sa castig azi?`);
+      return reply(`🎱 ${pick(ballAnswers)}`);
+    case "coin": case "moneda":
+      return reply(`🪙 A iesit: *${pick(["Cap", "Pajura"])}*!`);
+    case "dice": case "zar":
+      return reply(`🎲 Ai dat: *${1 + Math.floor(Math.random() * 6)}*`);
+    case "rate":
+      return reply(`📊 *${argText || "asta"}* primeste nota *${Math.floor(Math.random() * 101)}/100*`);
+    case "pick": {
+      const options = argText.split("|").map((s) => s.trim()).filter(Boolean);
+      if (options.length < 2) return reply(`🤔 Foloseste: ${PREFIX}pick pizza|burger|salata`);
+      return reply(`🎯 Aleg: *${pick(options)}*`);
+    }
+    case "rps": {
+      const choices = ["piatra", "hartie", "foarfeca"];
+      const mine = pick(choices);
+      const yours = (args[0] || "").toLowerCase();
+      if (!choices.includes(yours)) return reply(`✊ Foloseste: ${PREFIX}rps piatra / hartie / foarfeca`);
+      const beats = { piatra: "foarfeca", foarfeca: "hartie", hartie: "piatra" };
+      const result = yours === mine ? "Egalitate! 🤝" : beats[yours] === mine ? "Ai castigat! 🎉" : "Am castigat eu! 😎";
+      return reply(`Tu: *${yours}* • Eu: *${mine}*\n${result}`);
+    }
+    case "ship": {
+      const targets = targetsOf(msg, args);
+      const a = targets[0] || sender;
+      const b = targets[1] || sender;
+      const pct = Math.floor(Math.random() * 101);
+      const hearts = "❤️".repeat(Math.max(1, Math.round(pct / 20)));
+      return reply(`💘 ${mention(a)} + ${mention(b)}\nCompatibilitate: *${pct}%* ${hearts}`, [a, b]);
+    }
+    case "hug": case "slap": {
+      const [target] = targetsOf(msg, args);
+      if (!target) return reply(`Foloseste: ${PREFIX}${cmd} @user`);
+      const text = cmd === "hug"
+        ? `🤗 ${mention(sender)} il/o imbratiseaza pe ${mention(target)}!`
+        : `👋💥 ${mention(sender)} ii da o palma (in joaca) lui ${mention(target)}!`;
+      return reply(text, [sender, target]);
+    }
+  }
+
+  // --- comenzi de grup ---
+  const groupCmds = ["tagall","hidetag","kick","add","promote","demote","open","close",
+    "link","revoke","resetlink","setname","setdesc","groupinfo","admins","welcome","antilink"];
+  if (!groupCmds.includes(cmd)) return; // comanda necunoscuta: tacem
+
+  if (!isGroup) return reply("⚠️ Comanda asta merge doar intr-un grup.");
+  const meta = await sock.groupMetadata(from);
+  const participants = meta.participants;
+  const botJid = sock.user?.id || "";
+  const senderIsAdmin = isAdmin(participants, sender) || isOwner;
+  const botIsAdmin = isAdmin(participants, botJid);
+
+  if (cmd === "groupinfo") {
+    const admins = participants.filter((p) => p.admin).length;
+    return reply(`👥 *${meta.subject}*\nMembri: ${participants.length}\nAdmini: ${admins}\nDescriere: ${meta.desc || "-"}`);
+  }
+  if (cmd === "admins") {
+    const admins = participants.filter((p) => p.admin).map((p) => p.id);
+    return reply(`👑 *Adminii grupului:*\n${admins.map((j) => `• ${mention(j)}`).join("\n")}`, admins);
+  }
+
+  // Restul sunt doar pentru admini
+  if (!senderIsAdmin) return reply("⛔ Doar adminii pot folosi comanda asta.");
+
+  switch (cmd) {
+    case "tagall": {
+      const all = participants.map((p) => p.id);
+      const text = `📢 *${argText || "Atentie toata lumea!"}*\n\n${all.map((j) => mention(j)).join(" ")}`;
+      return sock.sendMessage(from, { text, mentions: all });
+    }
+    case "hidetag": {
+      const all = participants.map((p) => p.id);
+      return sock.sendMessage(from, { text: argText || "📢", mentions: all });
+    }
+    case "welcome": case "antilink": {
+      const on = ["on", "pornit", "1"].includes((args[0] || "").toLowerCase());
+      const off = ["off", "oprit", "0"].includes((args[0] || "").toLowerCase());
+      if (!on && !off) return reply(`Foloseste: ${PREFIX}${cmd} on / off`);
+      groupSettings(from)[cmd] = on;
+      saveSettings();
+      return reply(`${on ? "✅" : "❌"} *${cmd}* este acum ${on ? "pornit" : "oprit"} in acest grup.`);
+    }
+  }
+
+  // Comenzile de mai jos au nevoie ca botul sa fie admin
+  if (!botIsAdmin) return reply("⚠️ Fa-ma admin in grup ca sa pot face asta.");
+
+  switch (cmd) {
+    case "kick": case "promote": case "demote": {
+      const targets = targetsOf(msg, args);
+      if (!targets.length) return reply(`Foloseste: ${PREFIX}${cmd} @user (sau reply la mesajul lui)`);
+      const action = cmd === "kick" ? "remove" : cmd;
+      await sock.groupParticipantsUpdate(from, targets, action);
+      const done = { kick: "a fost dat afara 🚪", promote: "este acum admin 👑", demote: "nu mai este admin" }[cmd];
+      return reply(`✅ ${targets.map(mention).join(", ")} ${done}.`, targets);
+    }
+    case "add": {
+      const targets = targetsOf(msg, args);
+      if (!targets.length) return reply(`Foloseste: ${PREFIX}add 407xxxxxxxx`);
+      const res = await sock.groupParticipantsUpdate(from, targets, "add");
+      const failed = (res || []).filter((r) => r.status !== "200");
+      return reply(failed.length
+        ? "⚠️ Nu am putut adauga persoana (poate are setari de confidentialitate). Trimite-i linkul cu .link"
+        : `✅ ${targets.map(mention).join(", ")} a fost adaugat in grup!`, targets);
+    }
+    case "open":
+      await sock.groupSettingUpdate(from, "not_announcement");
+      return reply("🔓 Grupul este deschis: toata lumea poate scrie.");
+    case "close":
+      await sock.groupSettingUpdate(from, "announcement");
+      return reply("🔒 Grupul este inchis: doar adminii pot scrie.");
+    case "link": {
+      const code = await sock.groupInviteCode(from);
+      return reply(`🔗 Link de invitatie:\nhttps://chat.whatsapp.com/${code}`);
+    }
+    case "revoke": case "resetlink":
+      await sock.groupRevokeInvite(from);
+      return reply("♻️ Linkul vechi a fost anulat. Scrie .link pentru unul nou.");
+    case "setname":
+      if (!argText) return reply(`Foloseste: ${PREFIX}setname Numele nou`);
+      await sock.groupUpdateSubject(from, argText);
+      return reply(`✅ Numele grupului este acum: *${argText}*`);
+    case "setdesc":
+      if (!argText) return reply(`Foloseste: ${PREFIX}setdesc Descrierea noua`);
+      await sock.groupUpdateDescription(from, argText);
+      return reply("✅ Descrierea grupului a fost actualizata.");
+  }
+}
+
+// Pe Render (plan gratuit) serviciul trebuie sa raspunda HTTP pe PORT,
+// altfel Render il considera mort. Local, fara PORT, nu porneste nimic in plus.
+if (process.env.PORT) {
+  http
+    .createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(req.url === "/health" ? "ok" : `${config.botName} este online.`);
+    })
+    .listen(process.env.PORT, () => console.log(`🌐 Health server pe portul ${process.env.PORT}`));
+}
+
+startBot().catch((err) => {
+  console.error("Nu am putut porni botul:", err);
+  process.exit(1);
+});
