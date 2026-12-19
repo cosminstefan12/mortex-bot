@@ -1,7 +1,9 @@
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
+const os = require("os");
 const pino = require("pino");
+const youtubedl = require("youtube-dl-exec");
 const qrcode = require("qrcode-terminal");
 const {
   default: makeWASocket,
@@ -158,6 +160,9 @@ ${p}admins — lista adminilor
 ${p}welcome on/off — mesaj de bun venit
 ${p}antilink on/off — sterge linkurile
 
+*🎵 MUZICA*
+${p}play [nume melodie] — trimite melodia audio
+
 *🎉 FUN*
 ${p}joke — o gluma
 ${p}quote — un citat
@@ -246,6 +251,56 @@ async function startBot() {
   });
 }
 
+// ---------- .play: cauta pe YouTube si trimite audio ----------
+let playBusy = false;
+async function playSong(sock, msg, from, query) {
+  if (!query) return sock.sendMessage(from, { text: `🎵 Foloseste: ${PREFIX}play nume melodie` }, { quoted: msg });
+  if (playBusy) return sock.sendMessage(from, { text: "⏳ Descarc deja o melodie, asteapta putin." }, { quoted: msg });
+  playBusy = true;
+  const stamp = `play-${Date.now()}`;
+  try {
+    await sock.sendMessage(from, { text: `🔎 Caut: *${query}*...` }, { quoted: msg });
+    const info = await youtubedl(`ytsearch1:${query}`, {
+      dumpSingleJson: true, noPlaylist: true, noWarnings: true, skipDownload: true,
+    }, { timeout: 60000 });
+    const video = info.entries ? info.entries[0] : info;
+    if (!video) throw new Error("Nu am gasit nimic.");
+    if (video.duration && video.duration > 600) {
+      return sock.sendMessage(from, { text: "⚠️ Melodia e prea lunga (maxim 10 minute)." }, { quoted: msg });
+    }
+    const url = video.webpage_url || `https://www.youtube.com/watch?v=${video.id}`;
+    await youtubedl(url, {
+      format: "bestaudio[ext=m4a]/bestaudio[filesize<16M]/bestaudio",
+      maxFilesize: "16M",
+      noPlaylist: true,
+      noWarnings: true,
+      output: path.join(os.tmpdir(), `${stamp}.%(ext)s`),
+    }, { timeout: 120000 });
+    const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + "."));
+    if (!file) throw new Error("Descarcarea a esuat.");
+    const filePath = path.join(os.tmpdir(), file);
+    const buffer = fs.readFileSync(filePath);
+    fs.unlinkSync(filePath);
+    if (buffer.length > 16 * 1024 * 1024) throw new Error("Fisierul e prea mare pentru WhatsApp.");
+    const ext = path.extname(file).slice(1).toLowerCase();
+    const mimetype = ext === "m4a" || ext === "mp4" ? "audio/mp4" : ext === "mp3" ? "audio/mpeg" : "audio/ogg";
+    await sock.sendMessage(from, {
+      audio: buffer, mimetype, ptt: false, fileName: `${video.title || "melodie"}.${ext}`,
+    }, { quoted: msg });
+    await sock.sendMessage(from, { text: `🎵 *${video.title || query}*\n${url}` });
+  } catch (err) {
+    console.error("Eroare .play:", err.message || err);
+    await sock.sendMessage(from, {
+      text: "❌ Nu am putut descarca melodia. Incearca alt nume sau mai tarziu (YouTube blocheaza uneori serverele).",
+    }, { quoted: msg }).catch(() => {});
+  } finally {
+    playBusy = false;
+    for (const f of fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(stamp + "."))) {
+      fs.unlinkSync(path.join(os.tmpdir(), f));
+    }
+  }
+}
+
 async function handleMessage(sock, msg) {
   if (!msg.message || msg.key.remoteJid === "status@broadcast") return;
   const from = msg.key.remoteJid;
@@ -296,6 +351,8 @@ async function handleMessage(sock, msg) {
       return reply(`🤖 *${config.botName}*\nOwner: ${config.ownerName}\nPrefix: ${PREFIX}\nUptime: ${uptime()}\nScrie ${PREFIX}menu pentru comenzi.`);
     case "owner":
       return reply(`👑 Ownerul botului este *${config.ownerName}*.`);
+    case "play": case "muzica": case "song":
+      return playSong(sock, msg, from, argText);
     case "joke": case "gluma":
       return reply(`😂 ${pick(jokes)}`);
     case "quote": case "citat":
