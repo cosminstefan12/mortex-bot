@@ -279,8 +279,22 @@ async function startBot() {
   });
 }
 
-// ---------- .play: cauta pe YouTube si trimite audio ----------
+// ---------- .play: YouTube, cu rezerva SoundCloud ----------
 let playBusy = false;
+async function downloadAudio(url, stamp, extraFlags = {}) {
+  await youtubedl(url, {
+    format: "bestaudio[ext=m4a]/bestaudio[filesize<16M]/bestaudio/best[height<=360]",
+    maxFilesize: "16M",
+    noPlaylist: true,
+    noWarnings: true,
+    noCheckCertificates: true,
+    output: path.join(os.tmpdir(), `${stamp}.%(ext)s`),
+    ...extraFlags,
+  }, { timeout: 120000 });
+  const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + ".") && !f.endsWith(".part"));
+  if (!file) throw new Error("Descarcarea a esuat.");
+  return file;
+}
 async function playSong(sock, msg, from, query) {
   if (!query) return sock.sendMessage(from, { text: `🎵 Foloseste: ${PREFIX}play nume melodie` }, { quoted: msg });
   if (playBusy) return sock.sendMessage(from, { text: "⏳ Descarc deja o melodie, asteapta putin." }, { quoted: msg });
@@ -288,24 +302,46 @@ async function playSong(sock, msg, from, query) {
   const stamp = `play-${Date.now()}`;
   try {
     await sock.sendMessage(from, { text: `🔎 Caut: *${query}*...` }, { quoted: msg });
-    const info = await youtubedl(`ytsearch1:${query}`, {
-      dumpSingleJson: true, noPlaylist: true, noWarnings: true, skipDownload: true,
-    }, { timeout: 60000 });
-    const video = info.entries ? info.entries[0] : info;
-    if (!video) throw new Error("Nu am gasit nimic.");
-    if (video.duration && video.duration > 600) {
-      return sock.sendMessage(from, { text: "⚠️ Melodia e prea lunga (maxim 10 minute)." }, { quoted: msg });
+    let title = query, url = "", file = null, lastErr = null;
+
+    // 1) YouTube
+    try {
+      const info = await youtubedl(`ytsearch1:${query}`, {
+        dumpSingleJson: true, noPlaylist: true, noWarnings: true, skipDownload: true,
+        noCheckCertificates: true, extractorArgs: "youtube:player_client=android,ios,web",
+      }, { timeout: 60000 });
+      const video = info.entries ? info.entries[0] : info;
+      if (!video) throw new Error("Nu am gasit nimic pe YouTube.");
+      if (video.duration && video.duration > 600) throw new Error("Melodia e prea lunga (maxim 10 minute).");
+      title = video.title || query;
+      url = video.webpage_url || `https://www.youtube.com/watch?v=${video.id}`;
+      file = await downloadAudio(url, stamp, { extractorArgs: "youtube:player_client=android,ios,web" });
+    } catch (e) {
+      lastErr = e;
+      console.error("Eroare .play YouTube:", String(e.message || e).slice(0, 300));
     }
-    const url = video.webpage_url || `https://www.youtube.com/watch?v=${video.id}`;
-    await youtubedl(url, {
-      format: "bestaudio[ext=m4a]/bestaudio[filesize<16M]/bestaudio",
-      maxFilesize: "16M",
-      noPlaylist: true,
-      noWarnings: true,
-      output: path.join(os.tmpdir(), `${stamp}.%(ext)s`),
-    }, { timeout: 120000 });
-    const file = fs.readdirSync(os.tmpdir()).find((f) => f.startsWith(stamp + "."));
-    if (!file) throw new Error("Descarcarea a esuat.");
+
+    // 2) Rezerva: SoundCloud (YouTube blocheaza des serverele)
+    if (!file) {
+      const info = await youtubedl(`scsearch5:${query}`, {
+        dumpSingleJson: true, flatPlaylist: true, noWarnings: true, skipDownload: true,
+        noCheckCertificates: true,
+      }, { timeout: 60000 });
+      const entries = (info.entries || []).filter((e) => e && (!e.duration || e.duration <= 600));
+      for (const entry of entries) {
+        try {
+          file = await downloadAudio(entry.url || entry.webpage_url, stamp);
+          title = entry.title || query;
+          url = entry.webpage_url || entry.url || "";
+          break;
+        } catch (e) {
+          lastErr = e;
+          console.error("Eroare .play SoundCloud:", String(e.message || e).slice(0, 200));
+        }
+      }
+    }
+    if (!file) throw lastErr || new Error("Nu am gasit melodia.");
+
     const filePath = path.join(os.tmpdir(), file);
     const buffer = fs.readFileSync(filePath);
     fs.unlinkSync(filePath);
@@ -313,18 +349,18 @@ async function playSong(sock, msg, from, query) {
     const ext = path.extname(file).slice(1).toLowerCase();
     const mimetype = ext === "m4a" || ext === "mp4" ? "audio/mp4" : ext === "mp3" ? "audio/mpeg" : "audio/ogg";
     await sock.sendMessage(from, {
-      audio: buffer, mimetype, ptt: false, fileName: `${video.title || "melodie"}.${ext}`,
+      audio: buffer, mimetype, ptt: false, fileName: `${title}.${ext}`,
     }, { quoted: msg });
-    await sock.sendMessage(from, { text: `🎵 *${video.title || query}*\n${url}` });
+    await sock.sendMessage(from, { text: `🎵 *${title}*${url ? `\n${url}` : ""}` });
   } catch (err) {
-    console.error("Eroare .play:", err.message || err);
+    console.error("Eroare .play:", String(err.message || err).slice(0, 300));
     await sock.sendMessage(from, {
-      text: "❌ Nu am putut descarca melodia. Incearca alt nume sau mai tarziu (YouTube blocheaza uneori serverele).",
+      text: "❌ Nu am putut descarca melodia. Incearca alt nume (cu artistul) sau mai tarziu.",
     }, { quoted: msg }).catch(() => {});
   } finally {
     playBusy = false;
     for (const f of fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith(stamp + "."))) {
-      fs.unlinkSync(path.join(os.tmpdir(), f));
+      try { fs.unlinkSync(path.join(os.tmpdir(), f)); } catch {}
     }
   }
 }
